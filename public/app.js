@@ -407,6 +407,8 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
           showToast(fbErr.message, 'danger');
           return;
         }
+        // Clear any stale Firebase session from a previous user before falling back to backend auth
+        auth.signOut().catch(() => {});
       }
     }
 
@@ -2126,12 +2128,25 @@ async function handleConfirmSettingsPassword(e) {
     btn.disabled = true;
 
     let isVerified = false;
-    if (firebaseAuthActive && auth && auth.currentUser) {
-      // Re-authenticate using Firebase EmailAuthProvider
-      const user = auth.currentUser;
-      const credential = firebase.auth.EmailAuthProvider.credential(user.email, password);
-      await user.reauthenticateWithCredential(credential);
-      isVerified = true;
+    const fbUser = (firebaseAuthActive && auth) ? auth.currentUser : null;
+    const isSameFbUser = !!(
+      fbUser &&
+      fbUser.email &&
+      currentUser &&
+      currentUser.email &&
+      fbUser.email.toLowerCase() === currentUser.email.toLowerCase()
+    );
+
+    if (isSameFbUser) {
+      try {
+        const credential = firebase.auth.EmailAuthProvider.credential(fbUser.email, password);
+        await fbUser.reauthenticateWithCredential(credential);
+        isVerified = true;
+      } catch (fbErr) {
+        // Fall back to backend admin password verification if Firebase has a different/unlinked credential
+        const result = await apiCall('/admin/verify-password', 'POST', { password }, null, true);
+        isVerified = result.success;
+      }
     } else {
       // Local Auth verification (also used when admin logged in via local seeded credentials)
       const result = await apiCall('/admin/verify-password', 'POST', { password }, null, true);

@@ -685,26 +685,6 @@ if (hasServiceAccount && parsedClientConfig) {
     // Generate a random temporary password
     const tempPassword = 'CSK-' + Math.random().toString(36).substring(2, 8).toUpperCase();
 
-    // Sync temporary password to Firebase Auth if active
-    if (useFirebase && firebaseAuth) {
-      try {
-        const fbUser = await firebaseAuth.getUserByEmail(user.email);
-        await firebaseAuth.updateUser(fbUser.uid, { password: tempPassword });
-      } catch (fbErr) {
-        if (fbErr.code !== 'auth/user-not-found') {
-          console.error('[FORGOT PASSWORD FIREBASE SYNC ERROR]', fbErr.message);
-        }
-      }
-    }
-
-    // Hash and save the temporary password
-    const salt = bcrypt.genSaltSync(10);
-    user.passwordHash = bcrypt.hashSync(tempPassword, salt);
-    if (user.plainPassword !== undefined) {
-      user.plainPassword = tempPassword;
-    }
-    db.saveData(data);
-
     // Build the reset email
     const resetDate = mailService.fmtDate(new Date());
     const emailHtml = mailService.buildEmailTemplate({
@@ -737,22 +717,47 @@ if (hasServiceAccount && parsedClientConfig) {
     `
     });
 
-    // AWAIT the email — return real error if it fails (instead of false "success" popup)
+    // Send email FIRST so a failed SMTP delivery never locks the user out of their existing password
     try {
-      await mailService.sendMail({
+      const info = await mailService.sendMail({
         to: user.email,
         subject: '🔐 CSK Electronics - Password Reset — Temporary Password Inside',
         html: emailHtml
       });
+      if (info && info.mock) {
+        return res.status(500).json({
+          error: '❌ SMTP is not configured. Your password was NOT changed — please configure Gmail SMTP in Admin Settings.'
+        });
+      }
+
+      // Sync temporary password to Firebase Auth if active
+      if (useFirebase && firebaseAuth) {
+        try {
+          const fbUser = await firebaseAuth.getUserByEmail(user.email);
+          await firebaseAuth.updateUser(fbUser.uid, { password: tempPassword });
+        } catch (fbErr) {
+          if (fbErr.code !== 'auth/user-not-found') {
+            console.error('[FORGOT PASSWORD FIREBASE SYNC ERROR]', fbErr.message);
+          }
+        }
+      }
+
+      // Hash and save the temporary password only after email delivery succeeds
+      const salt = bcrypt.genSaltSync(10);
+      user.passwordHash = bcrypt.hashSync(tempPassword, salt);
+      if (user.plainPassword !== undefined) {
+        user.plainPassword = tempPassword;
+      }
+      db.saveData(data);
+
       // Send SMS notification
       const smsMessage = `CSK Electronics:\nPassword reset requested.\nTemp password: ${tempPassword}\nLogin: ${getAppUrl()}`;
       mailService.sendSimulatedSMS(user.phone || 'N/A', smsMessage);
       res.json({ message: `✅ Temporary password sent to ${user.email}. Please check your inbox (also check Spam folder).` });
     } catch (err) {
       console.error('[FORGOT PASSWORD EMAIL ERROR]', err.message);
-      // Password was already changed — inform user so they can contact admin
       res.status(500).json({
-        error: `❌ Email delivery failed: ${err.message}. Your password has been reset — please contact admin at 7075750640 for the temporary password.`
+        error: `❌ Email delivery failed: ${err.message}. Your existing password has NOT been changed.`
       });
     }
   });
@@ -809,7 +814,7 @@ if (hasServiceAccount && parsedClientConfig) {
       return res.status(404).json({ error: 'User not found' });
     }
 
-    if (!bcrypt.compareSync(password, user.passwordHash)) {
+    if (!user.passwordHash || !bcrypt.compareSync(password, user.passwordHash)) {
       return res.status(400).json({ error: 'Incorrect password' });
     }
 
